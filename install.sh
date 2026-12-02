@@ -24,6 +24,6 @@ sed -e "s|@LABEL@|$LABEL|" -e "s|@PYTHON@|$PYTHON|" -e "s|@SCRIPT@|$PWD/zotero_a
 launchctl bootout "gui/$(id -u)" "$P" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$P"
 echo "watching $INBOX; log: ~/Library/Logs/zotero-autoimport.log"
-if [ ! -f config.env ] || ! grep -q "^ZAI_LLM_CMD=" config.env; then
-  echo "note: set ZAI_LLM_CMD in config.env (see config.env.example)"
+if [ ! -f config.env ] || ! grep -qE "^(ZAI_LLM_CMD|ZAI_API_MODEL)=" config.env; then
+  echo "note: set ZAI_API_MODEL or ZAI_LLM_CMD in config.env (see config.env.example)"
 fi

@@ -37,9 +37,12 @@ For each file:
    (proofreaders, designers) among the creators; it ignores advertisement
    pages at the end of a book.
    For a scan without a text layer, the 9 pages are rendered to images for the
-   model to read; if that fails, the importer tries `ocrmypdf` on those pages
-   (when installed), then the file name, and finally imports the file under its
-   bare name so nothing is lost.
+   model to read; if the model cannot read images or cannot identify the pages,
+   the importer tries `ocrmypdf` on those pages (when installed), then the file
+   name, and finally imports the file under its bare name so nothing is lost.
+   Actual model or transport errors (network down, invalid key, rate limit,
+   non-zero CLI exit) do not fall back to the bare name — the file moves to
+   `failed/` instead.
 3. **Topic** (only if topics are configured). The same call returns one of
    your topics, which picks the collection.
 
@@ -66,7 +69,8 @@ Every run is logged to `~/Library/Logs/zotero-autoimport.log`.
 - macOS, Zotero 7 or later, running (the importer talks to it on
   `localhost:23119`; if Zotero is closed, files wait in the folder).
 - Python 3.9+, standard library only.
-- A model CLI configured in `config.env`, see [Model](#model).
+- A language model configured in `config.env` (an OpenAI-compatible HTTP API
+  such as OpenRouter, or a model CLI), see [Model](#model).
 - Poppler: `brew install poppler`. Optional: `brew install djvulibre` for DjVu,
   and `brew install ocrmypdf` (with `tesseract-lang`) as an OCR fallback for
   PDF scans.
@@ -76,7 +80,7 @@ Every run is logged to `~/Library/Logs/zotero-autoimport.log`.
 ```sh
 git clone https://github.com/ilnur-baibulov/zotero-autoimport
 cd zotero-autoimport
-cp config.env.example config.env   # set ZAI_LLM_CMD and your collection
+cp config.env.example config.env   # configure a model and your collection
 ./install.sh                       # or ./install.sh /path/to/another/folder
 ```
 
@@ -103,7 +107,10 @@ time, so pass it to `install.sh` instead.
 | `ZAI_TOPIC_<name>` | none | optional topic, see below |
 | `ZAI_TAG` | `auto-import` | tag put on every imported item |
 | `ZAI_DUP_TAG` | `possible-duplicate` | extra tag when a likely twin exists |
-| `ZAI_LLM_CMD` | none (required) | model command, see [Model](#model) |
+| `ZAI_API_URL` | `https://openrouter.ai/api/v1` | base URL of an OpenAI-compatible API |
+| `ZAI_API_KEY` | empty | API key (optional for local servers) |
+| `ZAI_API_MODEL` | none | API model ID; takes precedence over `ZAI_LLM_CMD` |
+| `ZAI_LLM_CMD` | none | model CLI command (used when `ZAI_API_MODEL` is unset) |
 | `ZAI_OCR_LANG` | installed Tesseract langs | languages passed to `ocrmypdf -l` |
 | `ZAI_CROSSREF_MAILTO` | empty | your e-mail for Crossref's polite pool |
 
@@ -122,9 +129,38 @@ belongs there. An item that fits no topic goes to `ZAI_COLLECTION`.
 
 ## Model
 
-Set `ZAI_LLM_CMD` in `config.env` to any command that prints the model's reply.
-`{prompt}` in the command is replaced by the prompt; without it, the prompt is
-sent on stdin.
+Configure either an OpenAI-compatible HTTP API or a CLI command in `config.env`.
+When `ZAI_API_MODEL` is set, the HTTP API is used; otherwise `ZAI_LLM_CMD` is run.
+
+### OpenAI-compatible HTTP API (OpenRouter, OpenCode Zen, OpenAI, local servers)
+
+Any endpoint implementing `/v1/chat/completions` is supported — OpenRouter,
+OpenCode Zen, OpenAI, DeepSeek, Groq, or a local Ollama / LM Studio server.
+For scans, page images are sent directly as base64 `image_url` blocks (if a
+text-only model rejects images, the importer falls back to `ocrmypdf` and then
+the file name).
+
+```sh
+# OpenRouter
+ZAI_API_URL=https://openrouter.ai/api/v1
+ZAI_API_KEY=sk-or-...
+ZAI_API_MODEL=google/gemini-2.5-flash
+
+# OpenCode Zen (use an OpenAI-compatible model from https://opencode.ai/zen/v1/models)
+ZAI_API_URL=https://opencode.ai/zen/v1
+ZAI_API_KEY=sk-...
+ZAI_API_MODEL=qwen3.6-plus-free
+```
+
+For a local server that needs no key (e.g. Ollama at `http://localhost:11434/v1`),
+leave `ZAI_API_KEY` unset. The HTTP API backend was verified against a local
+mock server and has not yet been tested live against remote providers.
+
+### Model CLI
+
+Alternatively, set `ZAI_LLM_CMD` in `config.env` to any command that prints the
+model's reply. `{prompt}` in the command is replaced by the prompt; without it,
+the prompt is sent on stdin.
 
 ```sh
 ZAI_LLM_CMD=agy --model gemini-3.8-flash-low -p {prompt}                 # Antigravity CLI

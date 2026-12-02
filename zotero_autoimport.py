@@ -5,8 +5,9 @@ Every PDF / DjVu / EPUB placed in INBOX becomes a Zotero item with the file
 attached, tagged TAG and filed into COLLECTION (or, if topics are configured,
 into the collection of its topic). Metadata come from Crossref when a DOI on
 the first pages checks out against the text, otherwise from a language model
-configured in ZAI_LLM_CMD that reads the title pages (as text, as rendered page
-images for scans, or via ocrmypdf / filename fallback).
+(an OpenAI-compatible HTTP API via ZAI_API_* or a CLI in ZAI_LLM_CMD) that
+reads the title pages (as text, as rendered page images for scans, or via
+ocrmypdf / filename fallback).
 
 Writes go through the endpoints of Zotero's browser connector on
 localhost:23119, which need no API key and therefore never pop an
@@ -16,6 +17,7 @@ Usage: zotero_autoimport.py [FILE ...]   (no arguments: process INBOX)
 Settings: the ZAI_* environment variables below; see README.md.
 """
 
+import base64
 import html
 import json
 import os
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -68,6 +71,9 @@ def read_topics():
 
 TOPICS = read_topics()
 LLM_CMD = env("ZAI_LLM_CMD", "")
+API_URL = env("ZAI_API_URL", "https://openrouter.ai/api/v1")
+API_KEY = env("ZAI_API_KEY", "")
+API_MODEL = env("ZAI_API_MODEL", "")
 TAG = env("ZAI_TAG", "auto-import")
 DUP_TAG = env("ZAI_DUP_TAG", "possible-duplicate")  # added when a likely twin exists
 MAILTO = env("ZAI_CROSSREF_MAILTO", "")  # Crossref's "polite pool", optional
@@ -342,20 +348,86 @@ def crossref(doi, first_text):
 
 # ---------------------------------------------------------------- the model
 
+class LLMError(RuntimeError):
+    """The model call failed (config, network, auth, quota, non-zero exit, bad reply)."""
+
+
+class Unidentified(RuntimeError):
+    """The model answered, but could not identify the document from this input."""
+
+
+class VisionUnsupported(Unidentified):
+    """The model rejected or could not read image input; fall back to OCR / file name."""
+
+
+def llm_api(prompt, images=()):
+    url = API_URL.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url += "/chat/completions"
+    if images:
+        content = [{"type": "text", "text": prompt}]
+        for img in images:
+            b64 = base64.b64encode(img.read_bytes()).decode("ascii")
+            content.append({"type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{b64}"}})
+    else:
+        content = prompt
+    payload = {"model": API_MODEL, "messages": [{"role": "user", "content": content}]}
+    headers = {"Content-Type": "application/json", "User-Agent": "zotero-autoimport"}
+    if API_KEY:
+        headers["Authorization"] = f"Bearer {API_KEY}"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            raw = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        if images and e.code in (400, 404, 422):
+            raise VisionUnsupported(f"API rejected images ({e.code}): {detail}") from e
+        raise LLMError(f"API error {e.code}: {detail}") from e
+    except Exception as e:
+        raise LLMError(f"API request failed: {e}") from e
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise LLMError(f"non-JSON API response: {raw[:300]}") from e
+    if "error" in body and "choices" not in body:
+        err = body["error"]
+        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+        code = err.get("code") if isinstance(err, dict) else None
+        if images and code in (400, 404, 422):
+            raise VisionUnsupported(f"API rejected images ({code}): {msg[:300]}")
+        raise LLMError(f"API error: {msg[:300]}")
+    choices = body.get("choices") or []
+    if not choices:
+        raise LLMError(f"API returned no choices: {raw[:300]}")
+    reply = (choices[0].get("message") or {}).get("content")
+    if isinstance(reply, list):
+        reply = "\n".join(p.get("text", "") for p in reply if isinstance(p, dict))
+    if not reply:
+        raise LLMError(f"empty API reply: {raw[:300]}")
+    return reply
+
+
 def llm(prompt, images=()):
     """The model's reply as text."""
+    if API_MODEL:
+        return llm_api(prompt, images)
     if not LLM_CMD:
-        raise RuntimeError("ZAI_LLM_CMD is not set; configure a model CLI in config.env")
+        raise LLMError("no model configured; set ZAI_API_MODEL or ZAI_LLM_CMD in config.env")
     with tempfile.TemporaryDirectory(prefix="zai-") as empty:  # nothing for an agent to explore
         cmd = shlex.split(LLM_CMD, comments=True)
         stdin = prompt
         if "{prompt}" in cmd:
             cmd = [prompt if a == "{prompt}" else a for a in cmd]
             stdin = None
-        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True,
-                           timeout=300, cwd=images[0].parent if images else empty)
+        try:
+            r = subprocess.run(cmd, input=stdin, capture_output=True, text=True,
+                               timeout=300, cwd=images[0].parent if images else empty)
+        except Exception as e:
+            raise LLMError(f"{cmd[0]} failed: {e}") from e
         if r.returncode:
-            raise RuntimeError(f"{cmd[0]} failed: {(r.stderr or r.stdout)[:300]}")
+            raise LLMError(f"{cmd[0]} failed: {(r.stderr or r.stdout)[:300]}")
         return r.stdout
 
 
@@ -372,10 +444,15 @@ def ask_topic(item):
 def ask_metadata(name, text, images=()):
     how = ""
     if images:
-        how = (" — it is a scan without a text layer, so the pages are given as image "
-               "files; read each of these files: " + ", ".join(map(str, images)))
+        if API_MODEL:
+            how = (" — it is a scan without a text layer, so the pages are attached "
+                   "as images in order (start pages first, then end pages)")
+        else:
+            how = (" — it is a scan without a text layer, so the pages are given as image "
+                   "files; read each of these files: " + ", ".join(map(str, images)))
     names = " | ".join(f'"{t}"' for t in TOPICS)
-    prompt = PROMPT.format(name=name, text=text or "(see image files)", how=how,
+    placeholder = "(see attached images)" if (images and API_MODEL) else "(see image files)"
+    prompt = PROMPT.format(name=name, text=text or placeholder, how=how,
                            types=" | ".join(FIELDS),
                            fields=", ".join(sorted({f for v in FIELDS.values() for f in v})),
                            topic_field=f'  "topic": {names},\n' if TOPICS else "",
@@ -387,9 +464,11 @@ def ask_metadata(name, text, images=()):
     except json.JSONDecodeError:
         data = None
     if not isinstance(data, dict):
-        raise RuntimeError(f"no JSON in model reply: {res[:200]}")
+        if images:
+            raise VisionUnsupported(f"no JSON in model reply: {res[:200]}")
+        raise LLMError(f"no JSON in model reply: {res[:200]}")
     if "error" in data:
-        raise RuntimeError(f"model could not identify the file: {data['error']}")
+        raise Unidentified(f"model could not identify the file: {data['error']}")
     return data
 
 
@@ -432,7 +511,7 @@ def clean(item):
             if v:
                 out[f] = v
     if not out.get("title"):
-        raise RuntimeError("no title")
+        raise Unidentified("no title")
     if "language" in out:
         out["language"] = language(out["language"])
     if "publisher" in out:
@@ -537,7 +616,7 @@ def from_filename(path):
     log("  using file name only")
     try:
         return clean(ask_metadata(path.name, "(no text layer; use the file name if it carries author or title)"))
-    except Exception as e:
+    except Unidentified as e:
         log(f"  {e}; falling back to bare file name")
         return {"itemType": "book", "title": path.stem, "creators": [], "topic": None}
 
@@ -546,8 +625,13 @@ def metadata(path):
     ext = path.suffix.lower()
     if ext == ".epub":
         try:
-            return clean(ask_metadata(path.name, epub_text(path)))
+            body = epub_text(path)
         except Exception as e:
+            log(f"  {e}")
+            return from_filename(path)
+        try:
+            return clean(ask_metadata(path.name, body))
+        except Unidentified as e:
             log(f"  {e}")
             return from_filename(path)
     try:
@@ -577,26 +661,30 @@ def metadata(path):
     if len(re.sub(r"\s", "", body)) >= MIN_TEXT:
         try:
             return clean(ask_metadata(path.name, body[:40000]))
-        except Exception as e:
+        except Unidentified as e:
             log(f"  {e}")
             return from_filename(path)
-    try:
-        with tempfile.TemporaryDirectory(prefix="zai-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="zai-") as tmp:
+        imgs = []
+        try:
             imgs = ([page_image(path, p, tmp, f"start-{i}") for i, p in enumerate(head, 1)]
                     + [page_image(path, p, tmp, f"end-{n - p + 1}") for p in tail])
             imgs = [i for i in imgs if i.exists()]
-            if imgs:
-                log(f"  no text layer, reading {len(imgs)} page images")
+        except Exception as e:
+            log(f"  image rendering failed ({e})")
+        if imgs:
+            log(f"  no text layer, reading {len(imgs)} page images")
+            try:
                 return clean(ask_metadata(path.name, "", imgs))
-    except Exception as e:
-        log(f"  image reading failed ({e})")
+            except Unidentified as e:
+                log(f"  image reading failed ({e})")
     ocr = ocr_pages(path, pages)
     if ocr:
         body = fmt_pages(ocr, head, tail, n)
         if len(re.sub(r"\s", "", body)) >= MIN_TEXT:
             try:
                 return clean(ask_metadata(path.name, body[:40000]))
-            except Exception as e:
+            except Unidentified as e:
                 log(f"  {e}")
     return from_filename(path)
 
